@@ -1,468 +1,628 @@
 
 import os
+import re
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import streamlit as st
 from google import genai
 
-# ==================================================
-# CONFIGURATION
-# ==================================================
+# =====================================================
+# NEXAAI V3.0 - CONFIGURATION
+# =====================================================
 
 st.set_page_config(
-    page_title="NexaAI - Intelligent Assistant",
+    page_title="NexaAI | Intelligent Assistant",
     page_icon="🤖",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
-DB_FILE = "nexaai.db"
-MODEL_NAME = "gemini-3.5-flash-lite"
+MODEL = "gemini-3.5-flash-lite"
+DB = "nexaai.db"
 
-# ==================================================
-# DATABASE
-# ==================================================
+# =====================================================
+# DATABASE AND MEMORY
+# =====================================================
 
-def get_connection():
-    return sqlite3.connect(DB_FILE, check_same_thread=False)
+def db():
+    return sqlite3.connect(DB, check_same_thread=False)
 
-def initialize_database():
-    with get_connection() as conn:
+def initialize():
+    with db() as conn:
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task TEXT NOT NULL,
-                due_date TEXT NOT NULL,
-                status TEXT DEFAULT 'Pending'
-            )
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            priority TEXT DEFAULT 'Medium',
+            status TEXT DEFAULT 'Pending',
+            created_at TEXT
+        )
+        """)
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            memory TEXT NOT NULL,
+            created_at TEXT
+        )
         """)
         conn.commit()
 
-def add_task(task, due_date):
-    with get_connection() as conn:
+def add_task(name, due, priority="Medium"):
+    with db() as conn:
         conn.execute(
-            "INSERT INTO tasks (task, due_date) VALUES (?, ?)",
-            (task, str(due_date))
+            """INSERT INTO tasks
+            (task, due_date, priority, created_at)
+            VALUES (?, ?, ?, ?)""",
+            (name, str(due), priority, datetime.now().isoformat())
         )
         conn.commit()
 
 def get_tasks():
-    with get_connection() as conn:
+    with db() as conn:
         return conn.execute(
-            "SELECT id, task, due_date, status FROM tasks ORDER BY due_date"
+            """SELECT id, task, due_date, priority, status
+            FROM tasks ORDER BY due_date ASC"""
         ).fetchall()
 
-def complete_task(task_id):
-    with get_connection() as conn:
+def update_task(task_id, status):
+    with db() as conn:
         conn.execute(
-            "UPDATE tasks SET status = 'Completed' WHERE id = ?",
-            (task_id,)
+            "UPDATE tasks SET status=? WHERE id=?",
+            (status, task_id)
         )
         conn.commit()
 
-def delete_task(task_id):
-    with get_connection() as conn:
+def remove_task(task_id):
+    with db() as conn:
+        conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        conn.commit()
+
+def save_memory(value):
+    with db() as conn:
         conn.execute(
-            "DELETE FROM tasks WHERE id = ?",
-            (task_id,)
+            "INSERT INTO memories (memory, created_at) VALUES (?, ?)",
+            (value, datetime.now().isoformat())
         )
         conn.commit()
 
-initialize_database()
+def get_memories():
+    with db() as conn:
+        return conn.execute(
+            "SELECT memory FROM memories ORDER BY id DESC LIMIT 15"
+        ).fetchall()
 
-# ==================================================
-# AI ENGINE
-# ==================================================
+initialize()
 
-def get_api_key():
+# =====================================================
+# GEMINI AI
+# =====================================================
+
+def get_key():
     try:
-        return st.secrets.get(
-            "GEMINI_API_KEY",
-            os.getenv("GEMINI_API_KEY", "")
-        )
+        return st.secrets["GEMINI_API_KEY"]
     except Exception:
         return os.getenv("GEMINI_API_KEY", "")
 
-def ask_ai(question, history):
-    api_key = get_api_key()
+def ask_gemini(question, history):
+    key = get_key()
 
-    if not api_key:
+    if not key:
         return "Gemini API key is missing. Add GEMINI_API_KEY in Streamlit Secrets."
 
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=key)
+
+        task_context = "\n".join(
+            f"Task {t[0]}: {t[1]}, due {t[2]}, "
+            f"priority {t[3]}, status {t[4]}"
+            for t in get_tasks()
+        )
+
+        memory_context = "\n".join(
+            item[0] for item in get_memories()
+        )
 
         conversation = "\n".join(
-            f"{item['role']}: {item['content']}"
-            for item in history[-12:]
+            f"{m['role']}: {m['content']}"
+            for m in history[-12:]
         )
 
         prompt = f"""
-You are NexaAI, an intelligent personal assistant.
+You are NexaAI, a helpful intelligent personal assistant.
 
-Your purpose:
-1. Help users manage everyday tasks.
-2. Help with learning and productivity.
-3. Create practical daily plans.
-4. Give personalized recommendations.
-5. Answer questions clearly and accurately.
+Your capabilities:
+- Answer questions.
+- Explain concepts.
+- Help users plan their day.
+- Recommend productivity improvements.
+- Help with education, technology and everyday activities.
 
-Be friendly, intelligent and concise.
-Never claim to have performed an action unless it was actually performed.
+Existing tasks:
+{task_context}
+
+User memories:
+{memory_context}
 
 Conversation:
 {conversation}
 
-User's latest question:
+Latest user message:
 {question}
 
-Respond as NexaAI.
+Rules:
+- Use clear, simple language.
+- Be practical and friendly.
+- Do not claim to have performed an action unless the system confirms it.
+- Suggest useful next steps when appropriate.
 """
 
         response = client.models.generate_content(
-            model=MODEL_NAME,
+            model=MODEL,
             contents=prompt
         )
 
         return response.text or "I couldn't generate a response. Please try again."
 
-    except Exception as error:
-        return f"AI connection error: {str(error)}"
+    except Exception as e:
+        return f"AI connection error: {str(e)}"
 
-# ==================================================
-# DESIGN
-# ==================================================
+# =====================================================
+# AGENT ENGINE - REAL TASK ACTIONS
+# =====================================================
+
+def execute_agent(message):
+    text = message.strip()
+    lower = text.lower()
+
+    # Add a task
+    add_match = re.match(
+        r"^(?:add|create|remember|schedule)\s+(?:a\s+)?task\s*[:\-]?\s*(.+)$",
+        text,
+        re.I
+    )
+
+    if add_match:
+        task_name = add_match.group(1).strip()
+
+        due = date.today()
+
+        if "tomorrow" in task_name.lower():
+            due = date.today() + timedelta(days=1)
+            task_name = re.sub(r"\btomorrow\b", "", task_name, flags=re.I).strip()
+
+        elif "today" in task_name.lower():
+            task_name = re.sub(r"\btoday\b", "", task_name, flags=re.I).strip()
+
+        if not task_name:
+            return "Please provide a task name."
+
+        add_task(task_name, due)
+        return f"✅ Task created successfully!\n\n**Task:** {task_name}\n\n**Due:** {due}"
+
+    # Show tasks
+    if any(x in lower for x in [
+        "show my tasks", "list my tasks", "view tasks",
+        "what are my tasks", "my tasks"
+    ]):
+        tasks = get_tasks()
+        if not tasks:
+            return "You don't have any tasks yet."
+
+        result = ["### Your tasks"]
+        for t in tasks:
+            result.append(
+                f"- **#{t[0]} {t[1]}** | {t[2]} | {t[3]} | {t[4]}"
+            )
+        return "\n".join(result)
+
+    # Complete a task using its ID
+    done_match = re.search(
+        r"(?:complete|finish|done)\s+(?:task\s*)?#?(\d+)",
+        lower
+    )
+
+    if done_match:
+        task_id = int(done_match.group(1))
+        tasks = get_tasks()
+
+        if any(t[0] == task_id for t in tasks):
+            update_task(task_id, "Completed")
+            return f"✅ Task #{task_id} marked as completed."
+
+        return "I couldn't find that task ID."
+
+    # Delete a task using its ID
+    delete_match = re.search(
+        r"(?:delete|remove)\s+(?:task\s*)?#?(\d+)",
+        lower
+    )
+
+    if delete_match:
+        task_id = int(delete_match.group(1))
+        tasks = get_tasks()
+
+        if any(t[0] == task_id for t in tasks):
+            remove_task(task_id)
+            return f"🗑️ Task #{task_id} deleted."
+
+        return "I couldn't find that task ID."
+
+    # Save a preference or memory
+    memory_match = re.match(
+        r"^(?:remember that|remember|save this preference)\s+(.+)$",
+        text,
+        re.I
+    )
+
+    if memory_match:
+        value = memory_match.group(1).strip()
+        if value:
+            save_memory(value)
+            return f"🧠 Saved to NexaAI memory: **{value}**"
+
+    # AI response for other questions
+    return ask_gemini(message, st.session_state.messages[:-1])
+
+# =====================================================
+# INTERFACE DESIGN
+# =====================================================
 
 st.markdown("""
 <style>
 .stApp {
-    background: linear-gradient(135deg, #071426, #122c48);
+    background: linear-gradient(140deg, #071321, #102b46);
     color: #ffffff;
 }
 .main-title {
-    font-size: 42px;
+    color: #50d8ff;
+    font-size: 40px;
     font-weight: 800;
-    color: #52d9ff;
 }
-.subtitle {
+.sub-title {
+    color: #b6c9dd;
     font-size: 16px;
-    color: #b5c8dc;
 }
-div.stButton > button {
-    border-radius: 10px;
+[data-testid="stMetric"] {
+    background: #17344f;
+    padding: 15px;
+    border-radius: 12px;
+}
+.stButton button {
+    border-radius: 9px;
+    font-weight: 600;
 }
 </style>
 """, unsafe_allow_html=True)
 
-# ==================================================
-# SIDEBAR
-# ==================================================
+# =====================================================
+# SESSION STATE
+# =====================================================
 
-st.sidebar.markdown("# 🤖 NexaAI")
-st.sidebar.caption("Think Smarter. Work Faster. Live Better.")
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "planner" not in st.session_state:
+    st.session_state.planner = {
+        "Morning": "",
+        "Afternoon": "",
+        "Evening": ""
+    }
+
+# =====================================================
+# SIDEBAR
+# =====================================================
+
+st.sidebar.title("🤖 NexaAI")
+st.sidebar.caption("Your Intelligent Daily Life Assistant")
 
 page = st.sidebar.radio(
-    "Navigation",
+    "MENU",
     [
         "Dashboard",
         "AI Assistant",
         "My Tasks",
         "Daily Planner",
         "Recommendations",
+        "Memory",
         "About"
     ]
 )
 
 st.sidebar.divider()
-st.sidebar.caption("NexaAI Version 2.0")
+st.sidebar.caption("Powered by Gemini AI")
 
-# ==================================================
+# =====================================================
 # HEADER
-# ==================================================
+# =====================================================
 
 st.markdown(
     '<div class="main-title">NexaAI 🤖</div>',
     unsafe_allow_html=True
 )
-
 st.markdown(
-    '<div class="subtitle">Your Intelligent Daily Life Assistant</div>',
+    '<div class="sub-title">Think Smarter. Work Faster. Live Better.</div>',
     unsafe_allow_html=True
 )
-
 st.divider()
 
-# ==================================================
+# =====================================================
 # DASHBOARD
-# ==================================================
+# =====================================================
 
 if page == "Dashboard":
 
     tasks = get_tasks()
-    pending = sum(1 for t in tasks if t[3] == "Pending")
-    completed = sum(1 for t in tasks if t[3] == "Completed")
+    pending = sum(t[4] == "Pending" for t in tasks)
+    completed = sum(t[4] == "Completed" for t in tasks)
 
     st.subheader("Welcome to NexaAI!")
 
-    st.write(
-        "Your AI-powered companion for productivity, "
-        "planning and everyday decisions."
-    )
+    a, b, c = st.columns(3)
+    a.metric("Total Tasks", len(tasks))
+    b.metric("Pending", pending)
+    c.metric("Completed", completed)
 
-    col1, col2, col3 = st.columns(3)
+    st.subheader("Today's overview")
 
-    col1.metric("Total Tasks", len(tasks))
-    col2.metric("Pending Tasks", pending)
-    col3.metric("Completed Tasks", completed)
+    today_tasks = [
+        t for t in tasks
+        if t[2] == str(date.today()) and t[4] == "Pending"
+    ]
 
-    st.subheader("What would you like to do?")
+    if today_tasks:
+        for t in today_tasks:
+            st.write(f"📌 **{t[1]}**")
+    else:
+        st.info("No pending tasks due today.")
 
-    col1, col2 = st.columns(2)
+    st.subheader("Quick actions")
 
-    with col1:
-        st.info("💬 AI Assistant\n\nAsk questions and get intelligent responses.")
+    x, y = st.columns(2)
 
-        st.info("📅 Daily Planner\n\nOrganize your day effectively.")
+    with x:
+        if st.button("💬 Open AI Assistant", use_container_width=True):
+            st.session_state.quick_page = "AI Assistant"
+            st.rerun()
 
-    with col2:
-        st.info("✅ Task Manager\n\nCreate and track your tasks.")
+    with y:
+        if st.button("➕ Add a Task", use_container_width=True):
+            st.session_state.quick_page = "My Tasks"
+            st.rerun()
 
-        st.info("💡 Recommendations\n\nGet productivity suggestions.")
-
-# ==================================================
+# =====================================================
 # AI ASSISTANT
-# ==================================================
+# =====================================================
 
 elif page == "AI Assistant":
 
-    st.subheader("💬 Chat with NexaAI")
+    st.subheader("💬 Talk to NexaAI")
 
-    st.caption("Powered by Google Gemini")
+    st.caption(
+        "Ask questions, request help or give commands to manage your tasks."
+    )
 
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
-
+    # Display chat history
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
-    question = st.chat_input("Ask NexaAI anything...")
+    # Always-visible chat input using a form
+    with st.form("nexa_chat_form", clear_on_submit=True):
+        col1, col2 = st.columns([5, 1])
 
-    if question:
+        with col1:
+            user_input = st.text_input(
+                "Message NexaAI",
+                placeholder="Ask anything or say: Add task: Study Python tomorrow",
+                label_visibility="collapsed"
+            )
+
+        with col2:
+            send = st.form_submit_button("Send", use_container_width=True)
+
+    if send and user_input.strip():
 
         st.session_state.messages.append({
             "role": "user",
-            "content": question
+            "content": user_input.strip()
         })
 
-        with st.chat_message("user"):
-            st.markdown(question)
+        with st.spinner("NexaAI is thinking..."):
 
-        with st.chat_message("assistant"):
-
-            with st.spinner("NexaAI is thinking..."):
-
-                answer = ask_ai(
-                    question,
-                    st.session_state.messages
-                )
-
-                st.markdown(answer)
+            answer = execute_agent(user_input.strip())
 
         st.session_state.messages.append({
             "role": "assistant",
             "content": answer
         })
 
-    if st.button("Clear Chat"):
+        st.rerun()
+
+    st.divider()
+
+    st.write("**Try these commands:**")
+
+    examples = [
+        "Add task: Study Python tomorrow",
+        "Show my tasks",
+        "Complete task 1",
+        "Remember that I prefer simple English"
+    ]
+
+    for example in examples:
+        st.code(example)
+
+    if st.button("Clear conversation"):
         st.session_state.messages = []
         st.rerun()
 
-# ==================================================
+# =====================================================
 # TASK MANAGER
-# ==================================================
+# =====================================================
 
 elif page == "My Tasks":
 
     st.subheader("✅ Smart Task Manager")
 
-    with st.form("add_task_form", clear_on_submit=True):
+    with st.form("task_form", clear_on_submit=True):
 
-        task_name = st.text_input("Enter your task")
-
-        due_date = st.date_input(
-            "Due date",
-            value=date.today()
+        name = st.text_input("Task name")
+        due = st.date_input("Due date", value=date.today())
+        priority = st.selectbox(
+            "Priority", ["High", "Medium", "Low"]
         )
 
-        submitted = st.form_submit_button("Add Task")
+        submit = st.form_submit_button("Create Task")
 
-        if submitted:
-
-            if task_name.strip():
-
-                add_task(task_name.strip(), due_date)
-
-                st.success("Task added successfully!")
-
+        if submit:
+            if name.strip():
+                add_task(name.strip(), due, priority)
+                st.success("Task saved!")
                 st.rerun()
-
             else:
-                st.warning("Please enter a task.")
+                st.warning("Enter a task name.")
 
     st.divider()
+    st.write("### All Tasks")
 
-    st.write("### Your Tasks")
-
-    tasks = get_tasks()
-
-    if not tasks:
-        st.info("No tasks yet. Add your first task!")
-
-    for task_id, task_name, due_date, status in tasks:
+    for t in get_tasks():
 
         with st.container(border=True):
 
-            col1, col2, col3 = st.columns([4, 2, 2])
+            st.markdown(f"**#{t[0]} — {t[1]}**")
+            st.caption(
+                f"Due: {t[2]} | Priority: {t[3]} | Status: {t[4]}"
+            )
 
-            with col1:
-                st.write(f"**{task_name}**")
-                st.caption(f"Due: {due_date}")
+            c1, c2 = st.columns(2)
 
-            with col2:
-
-                if status == "Completed":
-                    st.success("Completed")
-                else:
-                    st.warning("Pending")
-
-            with col3:
-
-                if status == "Pending":
-
-                    if st.button("Mark Done", key=f"done_{task_id}"):
-
-                        complete_task(task_id)
+            with c1:
+                if t[4] == "Pending":
+                    if st.button("Complete", key=f"complete_{t[0]}"):
+                        update_task(t[0], "Completed")
                         st.rerun()
 
-                if st.button("Delete", key=f"delete_{task_id}"):
-
-                    delete_task(task_id)
+            with c2:
+                if st.button("Delete", key=f"delete_{t[0]}"):
+                    remove_task(t[0])
                     st.rerun()
 
-# ==================================================
+# =====================================================
 # DAILY PLANNER
-# ==================================================
+# =====================================================
 
 elif page == "Daily Planner":
 
-    st.subheader("📅 Your Daily Planner")
+    st.subheader("📅 Smart Daily Planner")
+    st.write(date.today().strftime("%A, %d %B %Y"))
 
-    st.write(f"Today: {date.today().strftime('%d %B %Y')}")
+    for period in ["Morning", "Afternoon", "Evening"]:
 
-    morning = st.text_area("🌅 Morning priorities")
+        st.session_state.planner[period] = st.text_area(
+            f"{period} priorities",
+            value=st.session_state.planner[period],
+            key=f"planner_{period}"
+        )
 
-    afternoon = st.text_area("☀️ Afternoon priorities")
+    if st.button("Generate My Plan"):
 
-    evening = st.text_area("🌙 Evening priorities")
+        st.markdown("### Your Daily Schedule")
 
-    if st.button("Create Daily Plan"):
+        for period, content in st.session_state.planner.items():
+            st.markdown(f"**{period}**")
+            st.write(content or "No activities planned.")
 
-        st.markdown("### Your Schedule")
+        st.success("Daily plan generated!")
 
-        st.write("**Morning:**", morning or "No tasks added")
+    st.caption("Planner entries are currently stored for this session.")
 
-        st.write("**Afternoon:**", afternoon or "No tasks added")
-
-        st.write("**Evening:**", evening or "No tasks added")
-
-        st.success("Your daily plan is ready!")
-
-    st.divider()
-
-    st.write("### Today's Task Overview")
-
-    today_tasks = [
-        t for t in get_tasks()
-        if t[2] == str(date.today())
-    ]
-
-    for task in today_tasks:
-        st.write(f"- {task[1]} — {task[3]}")
-
-# ==================================================
+# =====================================================
 # RECOMMENDATIONS
-# ==================================================
+# =====================================================
 
 elif page == "Recommendations":
 
-    st.subheader("💡 Personalized Recommendations")
+    st.subheader("💡 AI Recommendations")
 
     goal = st.selectbox(
-        "Select your goal",
+        "Choose your goal",
         [
             "Improve productivity",
-            "Learn programming",
+            "Learn Python",
             "Prepare for interviews",
-            "Improve fitness",
+            "Improve study habits",
             "Manage time",
-            "Improve study habits"
+            "Improve fitness"
         ]
     )
 
-    if st.button("Generate Recommendations"):
+    if st.button("Get AI Recommendations"):
 
-        prompt = (
-            f"Give five practical and personalized recommendations "
-            f"for someone whose goal is: {goal}. "
-            f"Use simple English and actionable steps."
-        )
+        with st.spinner("Generating personalized suggestions..."):
 
-        with st.spinner("Preparing recommendations..."):
+            answer = ask_gemini(
+                f"Give me five practical recommendations for this goal: {goal}.",
+                []
+            )
 
-            result = ask_ai(prompt, [])
+        st.markdown(answer)
 
-        st.markdown(result)
+# =====================================================
+# MEMORY
+# =====================================================
 
-# ==================================================
+elif page == "Memory":
+
+    st.subheader("🧠 NexaAI Memory")
+
+    st.write("Information you explicitly ask NexaAI to remember.")
+
+    memories = get_memories()
+
+    if memories:
+        for memory in memories:
+            st.info(memory[0])
+    else:
+        st.info("No memories saved yet.")
+
+    st.caption(
+        "Example: In AI Assistant, type: "
+        "Remember that I prefer simple English."
+    )
+
+# =====================================================
 # ABOUT
-# ==================================================
+# =====================================================
 
 elif page == "About":
 
     st.subheader("About NexaAI")
 
     st.write("""
-    NexaAI is an AI-powered daily-life assistant.
+    NexaAI is an intelligent personal assistant built
+    around AI, natural language processing and agentic task execution.
 
-    ### Core Features
+    **Features**
+    - Gemini-powered AI conversations
+    - Natural language task commands
+    - Task management with SQLite
+    - Conversation history
+    - User memory
+    - Daily planner
+    - AI recommendations
 
-    - Natural language AI conversations
-    - Smart task management
-    - Daily planning
-    - Personalized recommendations
-    - Persistent task storage
-
-    ### Technology Stack
-
+    **Technology**
     - Python
     - Streamlit
     - Google Gemini API
     - SQLite
 
-    ### Hackathon Theme
-
+    **Hackathon Theme**
     AI, Agentic Intelligence & Cognitive Systems
-
-    **Tagline:** Think Smarter. Work Faster. Live Better.
     """)
 
-# ==================================================
-# FOOTER
-# ==================================================
-
 st.divider()
-
-st.caption(
-    "NexaAI | Your Intelligent Daily Life Assistant | Built with Python and AI"
-)
+st.caption("NexaAI V3.0 | Built with Python + Gemini AI")
